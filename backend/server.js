@@ -443,7 +443,19 @@ async function connectToMongo() {
   await batteryTelemetryCollection.createIndex({ teamNumber: 1, logId: 1 }, { sparse: true });
   await batteryReadingsCollection.createIndex({ teamNumber: 1, readingId: 1 }, { unique: true });
   await batteryReadingsCollection.createIndex({ teamNumber: 1, competitionId: 1, at: -1 });
-  await batteryReadingsCollection.createIndex({ createdAt: 1 }, { expireAfterSeconds: 60 * 24 * 60 * 60 });
+  const READINGS_KEEP_SECONDS = 30 * 24 * 60 * 60;
+  try {
+    await batteryReadingsCollection.createIndex({ createdAt: 1 }, { expireAfterSeconds: READINGS_KEEP_SECONDS });
+  } catch (err) {
+    if (err && (err.code === 85 || err.code === 86)) {
+      await db.command({
+        collMod: 'batteryReadings',
+        index: { keyPattern: { createdAt: 1 }, expireAfterSeconds: READINGS_KEEP_SECONDS },
+      });
+    } else {
+      throw err;
+    }
+  }
   await pushSubscriptionsCollection.createIndex({ endpoint: 1 }, { unique: true });
   await pushSubscriptionsCollection.createIndex({ teamNumber: 1, eventKey: 1 });
   await notifiedMatchesCollection.createIndex(
