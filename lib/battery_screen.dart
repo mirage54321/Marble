@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'batteryLOGIN_screen.dart';
 import 'battery_detail_screen.dart';
 import 'connector_setup_screen.dart';
+import 'battery_live.dart';
 
 const Yellor = Color(0xFFFFC107);
 const YellorLight = Color(0xFFFFF4E5);
@@ -157,6 +158,23 @@ class Battery {
   String get displayName =>
       (name != null && name!.trim().isNotEmpty) ? name!.trim() : label;
 
+  /// Latest voltage with spikes removed (falls back to the raw one until readings load).
+  double? get displayVolts {
+    final live = batteryLive[label.toLowerCase()];
+    final at = live?.at;
+    if (live != null &&
+        live.volts != null &&
+        at != null &&
+        DateTime.now().difference(at) < const Duration(minutes: kNodeOnlineMinutes)) {
+      return live.volts;
+    }
+    return lastVoltage;
+  }
+
+  /// True while the node's voltage keeps rising (3+ readings in a row). Not the manual "charging" flag.
+  bool get isChargingLive =>
+      nodeConnected && (batteryLive[label.toLowerCase()]?.charging ?? false);
+
   Duration get timeSinceCharged {
     if (chargedAt != null) return DateTime.now().difference(chargedAt!);
     return DateTime.now().difference(lastUsedAt);
@@ -252,62 +270,153 @@ String batteryChargedLabel(Battery b) {
 }
 
 
-String batteryNodeLine(Battery b) =>
-    b.nodeConnected ? '${b.lastVoltage!.toStringAsFixed(2)} V' : 'Not connected';
+String batteryNodeLine(Battery b) {
+  if (!b.nodeConnected) return 'Not connected';
+  final v = (b.displayVolts ?? b.lastVoltage!).toStringAsFixed(2);
+  return b.isChargingLive ? 'Charging · $v V' : '$v V';
+}
 
 
 
 
-class BatteryIcon extends StatelessWidget {
+class BatteryIcon extends StatefulWidget {
   final Battery battery;
   final double height;
 
   const BatteryIcon({super.key, required this.battery, this.height = 58});
 
   @override
+  State<BatteryIcon> createState() => _BatteryIconState();
+}
+
+class _BatteryIconState extends State<BatteryIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _pulse =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 1600));
+
+  bool get _charging => widget.battery.nodeConnected && widget.battery.isChargingLive;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncPulse();
+  }
+
+  @override
+  void didUpdateWidget(covariant BatteryIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncPulse();
+  }
+
+  void _syncPulse() {
+    if (_charging) {
+      if (!_pulse.isAnimating) _pulse.repeat(reverse: true);
+    } else if (_pulse.isAnimating) {
+      _pulse.stop();
+      _pulse.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final on = battery.nodeConnected;
-    return CustomPaint(
-      size: Size(height * 48 / 66, height),
-      painter: _BatteryIconPainter(
-          color: on ? nodeOnColor : nodeOffColor, full: on),
+    final b = widget.battery;
+    final connected = b.nodeConnected;
+    final charging = _charging;
+    final v = connected ? b.displayVolts : null;
+    const chargingColor = Color(kChargingColorValue);
+    final icon = AnimatedBuilder(
+      animation: _pulse,
+      builder: (context, _) => CustomPaint(
+        size: Size(widget.height * 48 / 66, widget.height),
+        painter: _BatteryIconPainter(
+          outline: charging
+              ? chargingColor
+              : (connected ? const Color(0xFF2B2410) : nodeOffColor),
+          fraction: v == null ? null : batteryFillFraction(v),
+          fill: charging
+              ? chargingColor
+              : (v == null ? nodeOffColor : Color(batteryLevelColorValue(v))),
+          charging: charging,
+          fillOpacity: charging ? 1.0 - 0.38 * _pulse.value : 1.0,
+        ),
+      ),
     );
+    // Not connected: the whole icon is faded and empty.
+    return connected ? icon : Opacity(opacity: 0.32, child: icon);
   }
 }
 
 class _BatteryIconPainter extends CustomPainter {
-  final Color color;
-  final bool full;
+  final Color outline;
+  final double? fraction; // 0..1, null = no fill
+  final Color fill;
+  final bool charging;
+  final double fillOpacity;
 
-  _BatteryIconPainter({required this.color, required this.full});
+  _BatteryIconPainter({
+    required this.outline,
+    required this.fraction,
+    required this.fill,
+    required this.charging,
+    required this.fillOpacity,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
-
     final sx = size.width / 48, sy = size.height / 66;
     RRect box(double x, double y, double w, double h, double r) =>
         RRect.fromRectAndRadius(
             Rect.fromLTWH(x * sx, y * sy, w * sx, h * sy), Radius.circular(r * sx));
 
-    final solid = Paint()..color = color;
-    canvas.drawRRect(box(17, 2, 14, 6, 2), solid);
+    canvas.drawRRect(box(17, 2, 14, 6, 2), Paint()..color = outline);
     canvas.drawRRect(
         box(5, 8, 38, 56, 7),
         Paint()
-          ..color = color
+          ..color = outline
           ..style = PaintingStyle.stroke
           ..strokeWidth = 3 * sx);
-    if (full) {
-      canvas.drawRRect(box(10, 12, 28, 48, 3), solid);
-    } else {
-      canvas.drawRRect(
-          box(16, 34, 16, 4, 2), Paint()..color = color.withValues(alpha: 0.55));
+
+    final f = fraction;
+    if (f == null) return;
+    // The inside of the battery is 48 tall and its bottom is at y = 60.
+    final raw = f * 48;
+    final h = raw < 3 ? 3.0 : raw;
+    canvas.drawRRect(box(10, 60 - h, 28, h, h / 2 < 3 ? h / 2 : 3),
+        Paint()..color = fill.withValues(alpha: fillOpacity));
+
+    if (charging) {
+      final bolt = Path()
+        ..moveTo(27 * sx, 17 * sy)
+        ..lineTo(14 * sx, 38 * sy)
+        ..lineTo(23 * sx, 38 * sy)
+        ..lineTo(20 * sx, 56 * sy)
+        ..lineTo(34 * sx, 31 * sy)
+        ..lineTo(25 * sx, 31 * sy)
+        ..close();
+      canvas.drawPath(bolt, Paint()..color = Colors.white);
+      canvas.drawPath(
+          bolt,
+          Paint()
+            ..color = const Color(0xFF0B6B2C)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.6 * sx
+            ..strokeJoin = StrokeJoin.round);
     }
   }
 
   @override
   bool shouldRepaint(covariant _BatteryIconPainter old) =>
-      old.color != color || old.full != full;
+      old.outline != outline ||
+      old.fraction != fraction ||
+      old.fill != fill ||
+      old.charging != charging ||
+      old.fillOpacity != fillOpacity;
 }
 
 
@@ -395,6 +504,8 @@ class _BatteryScreenState extends State<BatteryScreen>
   int _inFlight = 0;
   bool _polling = false;
   String? _lastRawJson;
+  DateTime _liveAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _liveLoading = false;
 
   @override
   void initState() {
@@ -452,6 +563,7 @@ class _BatteryScreenState extends State<BatteryScreen>
   Future<void> _poll() async {
     if (!mounted || _polling || _isLoading || teamNum == null) return;
     if (_inFlight > 0 || _pending.isNotEmpty) return;
+    unawaited(_loadLive());
     _polling = true;
     try {
       await _loadBatteries(silent: true);
@@ -483,6 +595,7 @@ class _BatteryScreenState extends State<BatteryScreen>
     _autoMode = !guest && _teamAuto;
     await _loadPending();
     await _loadBatteries();
+    unawaited(_loadLive());
     if (_teamAuto) unawaited(_loadNodes());
     if (mounted) _startPolling();
 
@@ -494,6 +607,33 @@ class _BatteryScreenState extends State<BatteryScreen>
         WidgetsBinding.instance
             .addPostFrameCallback((_) => _askConnectorFirstTime());
       }
+    }
+  }
+
+  /// Last hour of voltage readings, used to clean out spikes and spot charging.
+  Future<void> _loadLive() async {
+    final team = teamNum;
+    if (_liveLoading || _isGuest || team == null) return;
+    if (DateTime.now().difference(_liveAt) < const Duration(seconds: 12)) return;
+    if (!_batteries.any((b) => b.nodeConnected)) return;
+    _liveLoading = true;
+    try {
+      final uri = Uri.parse(
+          '$_base/battery/readings?teamNumber=${Uri.encodeQueryComponent(team)}&hours=1');
+      final res = await http
+          .get(uri, headers: {'X-Team-Passcode': _passcode ?? ''})
+          .timeout(const Duration(seconds: 15));
+      if (!mounted) return;
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        updateBatteryLive((data['series'] as Map<String, dynamic>?) ?? {});
+        setState(() {});
+      }
+    } catch (_) {
+      // Keep showing the last raw voltage if the readings can't be loaded.
+    } finally {
+      _liveAt = DateTime.now();
+      _liveLoading = false;
     }
   }
 
@@ -1314,7 +1454,7 @@ class _BatteryScreenState extends State<BatteryScreen>
         ? 'Sending${n.volts != null ? ' · ${n.volts!.toStringAsFixed(2)} V' : ''}'
         : n.lastSeenAt == null
             ? 'Not connected'
-            : 'Not connected · last seen ${timeAgoText(DateTime.now().difference(n.lastSeenAt!))}';
+            : 'Not connected';
     final known = n.label != null && _batteries.any((b) => b.label == n.label);
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -2524,6 +2664,8 @@ class _BatteryScreenState extends State<BatteryScreen>
     final suggested = _suggestedLabel == b.label;
     final tag = _tileTag(b, suggested);
     final connected = b.nodeConnected;
+    final charging = connected && b.isChargingLive;
+    const chargingColor = Color(kChargingColorValue);
     return SizedBox(
       width: width,
       child: TapCursor(
@@ -2531,12 +2673,17 @@ class _BatteryScreenState extends State<BatteryScreen>
         child: Container(
           padding: const EdgeInsets.fromLTRB(8, 8, 8, 12),
           decoration: BoxDecoration(
-            color: Colors.white,
+            color: charging ? const Color(0xFFF2FDF5) : Colors.white,
             borderRadius: BorderRadius.circular(16),
             border: Border.all(
-              color: suggested ? Yellor : Colors.black.withValues(alpha: 0.07),
-              width: suggested ? 2 : 0.5,
+              color: charging
+                  ? chargingColor
+                  : (suggested ? Yellor : Colors.black.withValues(alpha: 0.07)),
+              width: (charging || suggested) ? 2 : 0.5,
             ),
+            boxShadow: charging
+                ? [BoxShadow(color: chargingColor.withValues(alpha: 0.30), spreadRadius: 3)]
+                : null,
           ),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             SizedBox(
@@ -2558,7 +2705,9 @@ class _BatteryScreenState extends State<BatteryScreen>
                 style: TextStyle(
                     fontSize: 12,
                     fontWeight: connected ? FontWeight.w700 : FontWeight.w400,
-                    color: connected ? nodeOnColor : Colors.grey[500])),
+                    color: charging
+                        ? const Color(0xFF0E8A37)
+                        : (connected ? Colors.black87 : Colors.grey[500]))),
           ]),
         ),
       ),
@@ -2571,11 +2720,15 @@ class _BatteryScreenState extends State<BatteryScreen>
           const SizedBox(width: 6),
           Text(text, style: TextStyle(fontSize: 12, color: Colors.grey[600])),
         ]);
-    return Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-      item(nodeOnColor, 'Node connected'),
-      const SizedBox(width: 18),
-      item(nodeOffColor, 'Not connected'),
-    ]);
+    return Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 18,
+        runSpacing: 4,
+        children: [
+          item(const Color(kChargingColorValue), 'Charging'),
+          item(const Color(0xFF2B2410), 'Connected'),
+          item(nodeOffColor.withValues(alpha: 0.35), 'Not connected'),
+        ]);
   }
 
   Widget _addButton() {

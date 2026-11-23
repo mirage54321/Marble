@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import 'battery_live.dart';
 import 'battery_screen.dart';
 import 'tap_cursor.dart';
 
@@ -202,8 +203,13 @@ class _BatteryDetailScreenState extends State<BatteryDetailScreen> {
           (pair[1] as num).toDouble(),
         ));
       }
+      // Throw out spikes (13 V, 9 V, 13 V) before drawing.
+      final cleaned = [
+        for (final r in cleanBatteryReadings([for (final p in points) LiveReading(p.at, p.volts)]))
+          _Reading(r.at, r.volts)
+      ];
       setState(() {
-        _readings = points;
+        _readings = cleaned;
         _readingsAt = DateTime.now();
         _readingsError = null;
         _hover = null;
@@ -416,12 +422,16 @@ class _BatteryDetailScreenState extends State<BatteryDetailScreen> {
 
   Widget _header(Battery b) {
     final connected = b.nodeConnected;
-    final age = b.nodeAge;
-    final nodeText = connected
-        ? 'Node connected · ${b.lastVoltage!.toStringAsFixed(2)} V · ${timeAgoText(age!)}'
-        : age != null
-            ? 'Not connected · last reading ${timeAgoText(age)}'
-            : 'Not connected · no readings yet';
+    final charging = connected && b.isChargingLive;
+    final volts = (b.displayVolts ?? b.lastVoltage ?? 0).toStringAsFixed(2);
+    final nodeText = charging
+        ? 'Charging · $volts V'
+        : connected
+            ? 'Node connected · $volts V · ${timeAgoText(b.nodeAge!)}'
+            : 'Not connected';
+    final nodeColor = charging
+        ? const Color(0xFF0E8A37)
+        : (connected ? Colors.black87 : Colors.grey[600]);
     final tag = batteryStatusLabel(b);
 
     return Container(
@@ -445,14 +455,17 @@ class _BatteryDetailScreenState extends State<BatteryDetailScreen> {
             const SizedBox(height: 8),
             Row(children: [
               Icon(Icons.circle,
-                  size: 9, color: connected ? nodeOnColor : nodeOffColor),
+                  size: 9,
+                  color: charging
+                      ? const Color(kChargingColorValue)
+                      : (connected ? const Color(0xFF2B2410) : nodeOffColor)),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(nodeText,
                     style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w600,
-                        color: connected ? nodeOnColor : Colors.grey[600])),
+                        color: nodeColor)),
               ),
             ]),
             if (!widget.autoMode) ...[
