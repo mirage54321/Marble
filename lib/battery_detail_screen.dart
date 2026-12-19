@@ -91,6 +91,27 @@ class _Check {
 
 
 
+class _Volt {
+  final String state; // charging | resting | stale | none
+  final double? volts;
+  final List<_Check> checks;
+  const _Volt(this.state, this.volts, this.checks);
+}
+
+class _Analysis {
+  final bool empty;
+  final String summary;
+  final List<_Check> checks;
+  final String basedOn;
+  const _Analysis({
+    this.empty = false,
+    this.summary = '',
+    this.checks = const [],
+    this.basedOn = '',
+  });
+  const _Analysis.none() : this(empty: true);
+}
+
 class BatteryDetailScreen extends StatefulWidget {
   final String label;
   final String team;
@@ -380,12 +401,15 @@ class _BatteryDetailScreenState extends State<BatteryDetailScreen> {
                       if (!widget.isGuest) ...[
                         const SizedBox(height: 22),
                         _statsSection(),
-                        _readsSection(),
                         _matchesSection(),
                       ],
                       if (widget.showFlags && b.flags.isNotEmpty) ...[
                         const SizedBox(height: 22),
                         _flagsSection(b),
+                      ],
+                      if (!widget.isGuest) ...[
+                        const SizedBox(height: 26),
+                        _readsButton(),
                       ],
                     ],
                   ),
@@ -875,55 +899,269 @@ class _BatteryDetailScreenState extends State<BatteryDetailScreen> {
     }
   }
 
-  Widget _readsSection() {
-    if (!_insightsLoaded) return const SizedBox.shrink();
-    final checks = _checks();
+  // ---- "How Marble reads this battery": a button that opens a popup ----
+
+  static const int _readsHours = 6;
+  static const Duration _readsMinWait = Duration(milliseconds: 1400);
+
+  /// Fresh, cleaned voltage readings for [hours]. Throws if they can't be loaded.
+  Future<List<_Reading>> _fetchSeries(int hours) async {
+    final uri = Uri.parse(
+        '$_kBase/battery/readings?teamNumber=${Uri.encodeQueryComponent(widget.team)}&hours=$hours');
+    final res =
+        await http.get(uri, headers: _headers).timeout(const Duration(seconds: 15));
+    if (res.statusCode != 200) throw StateError('readings ${res.statusCode}');
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final series = (data['series'] as Map<String, dynamic>?) ?? {};
+    List<dynamic> raw = [];
+    for (final entry in series.entries) {
+      if (entry.key.toLowerCase() == widget.label.toLowerCase()) {
+        raw = entry.value as List<dynamic>;
+      }
+    }
+    final pts = <LiveReading>[
+      for (final p in raw)
+        LiveReading(
+          DateTime.fromMillisecondsSinceEpoch(((p as List<dynamic>)[0] as num).toInt()),
+          (p[1] as num).toDouble(),
+        ),
+    ];
+    return [
+      for (final r in cleanBatteryReadings(pts)) _Reading(r.at, r.volts),
+    ];
+  }
+
+  _Volt _voltageReading(List<_Reading> series) {
+    if (series.length < kMinVoltReadings) return const _Volt('none', null, []);
+    final live = [for (final r in series) LiveReading(r.at, r.volts)];
+    final now = DateTime.now();
+    final volts = live.last.volts;
+    final age = now.difference(live.last.at);
+    if (age > kChargeDataStale) {
+      return _Volt('stale', volts, [
+        _Check('info', 'No recent voltage',
+            'The last reading was ${timeAgoText(age)}. The node may be off or out of range.'),
+      ]);
+    }
+    final info = batteryChargeInfo(live, now: now);
+    if (info.charging) {
+      final detail = info.since != null
+          ? 'Plugged in ${timeAgoText(now.difference(info.since!))}. The voltage jumped from '
+              '${info.fromVolts!.toStringAsFixed(2)} V to ${info.toVolts!.toStringAsFixed(2)} V '
+              'and is holding there, which is what a charger does.'
+          : 'The voltage has been climbing steadily and is at ${volts.toStringAsFixed(2)} V, '
+              'which looks like a charger.';
+      return _Volt('charging', volts, [_Check('good', 'Charging', detail)]);
+    }
+    final v = volts.toStringAsFixed(2);
+    final check = volts >= 12.4
+        ? _Check('good', 'Well charged', '$v V, not on a charger.')
+        : volts >= 11.8
+            ? _Check('info', 'Partly charged', '$v V, not on a charger.')
+            : _Check('warn', 'Needs a charge', '$v V and not charging.');
+    return _Volt('resting', volts, [check]);
+  }
+
+  _Analysis _analyze(List<_Reading> series) {
+    final volt = _voltageReading(series);
+    final logChecks = _checks();
+    if (volt.checks.isEmpty && logChecks.isEmpty) return const _Analysis.none();
+
+    final String summary;
+    if (volt.state == 'charging') {
+      summary = 'Charging right now.';
+    } else if (logChecks.isNotEmpty) {
+      summary = _summary();
+    } else if (volt.state == 'stale') {
+      summary = 'No recent voltage readings.';
+    } else {
+      summary = 'Resting at ${volt.volts!.toStringAsFixed(2)} V.';
+    }
+
     final n = _health?.matchCount ?? 0;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 22),
-      child: _section(
-        'How Marble reads this battery',
-        Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(_summary(),
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-          if (checks.isNotEmpty) const SizedBox(height: 8),
-          for (final c in checks)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Container(
-                  width: 22,
-                  height: 22,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: _checkColor(c.status).withValues(alpha: 0.16),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Text(_checkMark(c.status),
-                      style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                          color: _checkColor(c.status))),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text(c.title,
-                        style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
-                    Text(c.detail,
-                        style: TextStyle(fontSize: 12.5, color: Colors.grey[600])),
-                  ]),
-                ),
-              ]),
+    final parts = <String>[
+      if (n > 0) '$n robot log${n == 1 ? '' : 's'}',
+      if (volt.checks.isNotEmpty)
+        '${series.length} voltage readings from the last $_readsHours hours',
+    ];
+    return _Analysis(
+      summary: summary,
+      checks: [...volt.checks, ...logChecks],
+      basedOn: 'Based on ${parts.join(' and ')}',
+    );
+  }
+
+  /// Loads fresh readings and match insights, and always takes at least a moment so the popup can "think".
+  Future<_Analysis> _buildAnalysis() async {
+    try {
+      final seriesF = _fetchSeries(_readsHours).catchError((_) => <_Reading>[]);
+      final insightsF = _loadInsights();
+      await Future.wait<void>([
+        seriesF,
+        insightsF,
+        Future<void>.delayed(_readsMinWait),
+      ]);
+      return _analyze(await seriesF);
+    } catch (_) {
+      return const _Analysis.none();
+    }
+  }
+
+  Widget _readsButton() {
+    return TapCursor(
+      onTap: _openReads,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(14, 14, 12, 14),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [YellorLight, Colors.white],
+          ),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: Yellor, width: 1.4),
+          boxShadow: [
+            BoxShadow(
+              color: Yellor.withValues(alpha: 0.28),
+              blurRadius: 14,
+              offset: const Offset(0, 5),
             ),
-          const SizedBox(height: 6),
-          Text(
-              '${n == 0 ? 'No robot logs yet' : 'Based on $n robot log${n == 1 ? '' : 's'}'}. '
-              'This overview is a first draft and will get more detailed.',
-              style: TextStyle(fontSize: 11.5, color: Colors.grey[500])),
+          ],
+        ),
+        child: Row(children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+                color: Yellor, borderRadius: BorderRadius.circular(13)),
+            child: const Icon(Icons.auto_awesome, color: Colors.white, size: 21),
+          ),
+          const SizedBox(width: 13),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('How Marble reads this battery',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 2),
+              Text('What its voltage and robot logs say',
+                  style: TextStyle(fontSize: 12.5, color: Colors.grey[600])),
+            ]),
+          ),
+          Icon(Icons.chevron_right, color: Colors.grey[500]),
         ]),
       ),
     );
+  }
+
+  void _openReads() {
+    final future = _buildAnalysis();
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: const Color.fromARGB(255, 255, 255, 248),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 12, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(children: [
+                  Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                        color: Yellor, borderRadius: BorderRadius.circular(10)),
+                    child: const Icon(Icons.auto_awesome, color: Colors.white, size: 17),
+                  ),
+                  const SizedBox(width: 11),
+                  const Expanded(
+                    child: Text('How Marble reads this battery',
+                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+                  ),
+                  TapCursor(
+                    onTap: () => Navigator.pop(ctx),
+                    child: Padding(
+                      padding: const EdgeInsets.all(8),
+                      child: Icon(Icons.close, size: 20, color: Colors.grey[600]),
+                    ),
+                  ),
+                ]),
+                const SizedBox(height: 12),
+                Flexible(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: FutureBuilder<_Analysis>(
+                      future: future,
+                      builder: (context, snap) => AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 320),
+                        child: snap.connectionState != ConnectionState.done
+                            ? const _ReadsLoading(key: ValueKey('loading'))
+                            : KeyedSubtree(
+                                key: const ValueKey('done'),
+                                child: _readsResult(snap.data ?? const _Analysis.none()),
+                              ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _readsResult(_Analysis a) {
+    if (a.empty) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 30),
+        child: Center(
+          child: Text('Not enough data.',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+        ),
+      );
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(a.summary,
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+      const SizedBox(height: 6),
+      for (final c in a.checks)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Container(
+              width: 22,
+              height: 22,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: _checkColor(c.status).withValues(alpha: 0.16),
+                shape: BoxShape.circle,
+              ),
+              child: Text(_checkMark(c.status),
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: _checkColor(c.status))),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(c.title,
+                    style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                Text(c.detail,
+                    style: TextStyle(fontSize: 12.5, color: Colors.grey[600])),
+              ]),
+            ),
+          ]),
+        ),
+      const SizedBox(height: 8),
+      Text('${a.basedOn}. This overview is a first draft and will get more detailed.',
+          style: TextStyle(fontSize: 11.5, color: Colors.grey[500])),
+    ]);
   }
 
   Widget _matchesSection() {
@@ -1117,4 +1355,63 @@ class _GraphPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _GraphPainter old) =>
       old.points != points || old.hover != hover || old.hours != hours || old.now != now;
+}
+
+
+/// The "thinking" state of the popup: a spinner and three steps that light up one after another.
+class _ReadsLoading extends StatefulWidget {
+  const _ReadsLoading({super.key});
+
+  @override
+  State<_ReadsLoading> createState() => _ReadsLoadingState();
+}
+
+class _ReadsLoadingState extends State<_ReadsLoading>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1300))
+    ..forward();
+
+  static const _steps = [
+    'Reading the voltage trace',
+    'Checking robot logs',
+    'Putting it together',
+  ];
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 22),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        const SizedBox(
+          width: 44,
+          height: 44,
+          child: CircularProgressIndicator(strokeWidth: 4, color: Yellor),
+        ),
+        const SizedBox(height: 20),
+        for (var i = 0; i < _steps.length; i++)
+          AnimatedBuilder(
+            animation: _c,
+            builder: (context, _) {
+              final t = Curves.easeOut
+                  .transform(((_c.value - i * 0.3) / 0.3).clamp(0.0, 1.0));
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Opacity(
+                  opacity: 0.25 + 0.75 * t,
+                  child: Text(_steps[i],
+                      style: TextStyle(fontSize: 14, color: Colors.grey[700])),
+                ),
+              );
+            },
+          ),
+      ]),
+    );
+  }
 }

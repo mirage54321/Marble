@@ -610,7 +610,7 @@ class _BatteryScreenState extends State<BatteryScreen>
     }
   }
 
-  /// Last hour of voltage readings, used to clean out spikes and spot charging.
+  /// Last two hours of voltage readings, used to clean out spikes and spot charging.
   Future<void> _loadLive() async {
     final team = teamNum;
     if (_liveLoading || _isGuest || team == null) return;
@@ -619,7 +619,7 @@ class _BatteryScreenState extends State<BatteryScreen>
     _liveLoading = true;
     try {
       final uri = Uri.parse(
-          '$_base/battery/readings?teamNumber=${Uri.encodeQueryComponent(team)}&hours=1');
+          '$_base/battery/readings?teamNumber=${Uri.encodeQueryComponent(team)}&hours=2');
       final res = await http
           .get(uri, headers: {'X-Team-Passcode': _passcode ?? ''})
           .timeout(const Duration(seconds: 15));
